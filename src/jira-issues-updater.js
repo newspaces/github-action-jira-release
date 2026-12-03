@@ -1,47 +1,29 @@
-/**
- * Jira issues updater.
- *
- * Loops over all tickets in Jira and updates field "Fix Versions" with the current $jiraVersion value
- */
-
-import getJiraTicketsFromCommits from './github-api-client'
 import jiraClient from './jira-client'
 
-async function updateJiraTickets(tickets, jiraVersion) {
-  const promises = tickets.map(async (t) => {
-    try {
-      const response = await jiraClient
-        .put(`rest/api/3/issue/${t}`, {
-          json: {
-            update: {
-              fixVersions: [
-                {
-                  add: { name: jiraVersion },
-                },
-              ],
-            },
-          },
-        })
+export default async function setFixVersion(tickets, jiraVersion) {
+  const results = await Promise.allSettled(
+    tickets.map(async (ticket) => {
+      const path = `rest/api/3/issue/${ticket}`
+      const issue = await jiraClient
+        .get(path, { searchParams: { fields: 'fixVersions' } })
         .json()
-
-      return response
-    } catch (error) {
-      console.error(
-        `Failed to update issue ${t}:`,
-        error.response?.body || error
+      if (
+        issue.fields.fixVersions.some(
+          (version) => version.id === jiraVersion.id
+        )
       )
-      throw error
-    }
-  })
-
-  return await Promise.allSettled(promises)
+        return
+      await jiraClient.put(path, {
+        json: { update: { fixVersions: [{ add: { id: jiraVersion.id } }] } },
+      })
+    })
+  )
+  const failed = tickets.filter(
+    (_, index) => results[index].status === 'rejected'
+  )
+  if (failed.length) {
+    throw new Error(
+      `Could not add Jira version ${jiraVersion.name} to ${failed.join(', ')}. Rerun the tag workflow to retry.`
+    )
+  }
 }
-
-async function setFixVersion(jiraVersion) {
-  return getJiraTicketsFromCommits()
-    .then((t) => updateJiraTickets(t, jiraVersion))
-    .catch((e) => console.error(e))
-    .then(() => console.info('Done!'))
-}
-
-export default setFixVersion

@@ -8,6 +8,7 @@
     "npm": ">=10"
   },
   "scripts": {
+    "test": "node --test tests/*.test.js",
     "build": "rollup -c rollup.config.js",
     "lint": "prettier -c ./src/**/*.js",
     "lint-fix": "prettier -w ./src/**/*.js"

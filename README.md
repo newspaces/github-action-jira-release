@@ -11,17 +11,17 @@ NPM 10+
 
 When a new Pre-Release is published in Github (essentially, when a new tag is created), the `release` event of type `published` is emitted. It is possible to configure GHA workflow to react on that event.
 
-The `Jira Release` action will fetch details about the Release - the name and the tag. Then, it will grab the last 2 tags, and will get the change log between those, looping through each commit.
+The action compares the triggering tag with its preceding tag in the repository's tag list. For the first tag, it publishes the Jira version with the existing ticket assignments.
 
 From each commit's summary the JIRA issue number will be extracted.
 
 **NOTE**: *The action is built with the assumption that commit messages are written in a certain format: `JIRA-123: Commit summary message` (essentially, it is the format supported by the commitizen project, see <https://www.npmjs.com/package/commitlint-config-jira>).*
 
-Next, the Action will go to Jira (via REST API) and create a new Release named after the repository name concatenated via '-' with the tag name.
+The action looks up the exact version name in the configured Jira project. For example, tag `v1.2.0` in repository `widget` maps to `widget-1.2.0`. It marks a planned version as released, sets the release date to the current UTC date and preserves its description and other metadata. If the version is missing, it creates it as released and records the commit-derived ticket keys in its description.
 
 **NOTE**: *If tag's name starts with the `v` prefix, then the prefix will be dropped.*
 
-The title of the Github Release will be used as a description of the Release in Jira.
+Running the same tag again preserves the original release date and retries missing ticket assignments.
 
 **Example:**
 

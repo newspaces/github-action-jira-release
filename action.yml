@@ -1,5 +1,5 @@
 name: 'Sync Github and Jira Releases'
-description: 'Creates new Jira Release (version) when Github release is published. Updates tickets "Fix versions" field.'
+description: 'Releases the matching Jira version or creates it if missing, then adds it to the relevant tickets.'
 branding:
   icon: "link"
   color: "blue"

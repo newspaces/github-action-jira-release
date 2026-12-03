@@ -31241,78 +31241,6 @@ function requireCore () {
 
 var coreExports = requireCore();
 
-/**
- * Fetches all commits which are in the latest release (compares last and second-to-last releases)
- * Picks Jira issue key from the commit message
- */
-
-
-const defaultApiParams = { owner: githubExports.context.repo.owner, repo: githubExports.context.repo.repo };
-const jiraTicketRegex = new RegExp(
-  `(${coreExports.getInput('project_key')}-\\d+)`,
-  'i'
-);
-
-const token = process.env.GITHUB_TOKEN;
-if (!token) throw new Error('GITHUB_TOKEN is not set')
-const github = githubExports.getOctokit(token);
-
-async function getJiraTicketsFromCommits() {
-  const { data: tags } = await github.rest.repos.listTags({
-    ...defaultApiParams,
-    per_page: 2,
-  });
-  const [latestTag, previousTag] = tags;
-
-  const [latestCommit, previousCommit] = await Promise.all([
-    github.rest.repos.getCommit({
-      ...defaultApiParams,
-      ref: latestTag.commit.sha,
-    }),
-    github.rest.repos.getCommit({
-      ...defaultApiParams,
-      ref: previousTag.commit.sha,
-    }),
-  ]);
-
-  // We are shifting the last commit's date one second, so to not include the commit from the previous tag
-  const since = new Date(
-    new Date(previousCommit.data.commit.committer.date).valueOf() + 1000
-  ).toISOString();
-
-  const commits = await github.rest.repos.listCommits({
-    ...defaultApiParams,
-    since,
-    until: latestCommit.data.commit.committer.date,
-  });
-
-  const jiraTickets = commits.data
-    .map((c) => {
-      const regexMatches = jiraTicketRegex.exec(c.commit.message) || [];
-
-      return regexMatches[1]
-    })
-    .filter((el) => el);
-
-  try {
-    const diff = await github.rest.repos.compareCommitsWithBasehead({
-      ...defaultApiParams,
-      basehead: `${previousTag.name}...${latestTag.name}`,
-    });
-
-    diff.data.commits.forEach((commit) => {
-      const regexMatches = jiraTicketRegex.exec(commit.commit.message) || [];
-      if (regexMatches[1]) {
-        jiraTickets.push(regexMatches[1]);
-      }
-    });
-  } catch (error) {
-    console.error('Error compareCommitsWithBasehead', error);
-  }
-
-  return Array.from(new Set(jiraTickets)) // use Set to eliminate duplicate entries
-}
-
 const typedArrayTypeNames = [
     'Int8Array',
     'Uint8Array',
@@ -42018,78 +41946,147 @@ const jiraClient = got.extend({
   ...JiraConfig.JiraAuthCredentials,
 });
 
-/**
- * Jira issues updater.
- *
- * Loops over all tickets in Jira and updates field "Fix Versions" with the current $jiraVersion value
- */
-
-
-async function updateJiraTickets(tickets, jiraVersion) {
-  const promises = tickets.map(async (t) => {
-    try {
-      const response = await jiraClient
-        .put(`rest/api/3/issue/${t}`, {
-          json: {
-            update: {
-              fixVersions: [
-                {
-                  add: { name: jiraVersion },
-                },
-              ],
-            },
-          },
-        })
+async function setFixVersion(tickets, jiraVersion) {
+  const results = await Promise.allSettled(
+    tickets.map(async (ticket) => {
+      const path = `rest/api/3/issue/${ticket}`;
+      const issue = await jiraClient
+        .get(path, { searchParams: { fields: 'fixVersions' } })
         .json();
-
-      return response
-    } catch (error) {
-      console.error(
-        `Failed to update issue ${t}:`,
-        error.response?.body || error
-      );
-      throw error
-    }
-  });
-
-  return await Promise.allSettled(promises)
+      if (
+        issue.fields.fixVersions.some(
+          (version) => version.id === jiraVersion.id
+        )
+      )
+        return
+      await jiraClient.put(path, {
+        json: { update: { fixVersions: [{ add: { id: jiraVersion.id } }] } },
+      });
+    })
+  );
+  const failed = tickets.filter(
+    (_, index) => results[index].status === 'rejected'
+  );
+  if (failed.length) {
+    throw new Error(
+      `Could not add Jira version ${jiraVersion.name} to ${failed.join(', ')}. Rerun the tag workflow to retry.`
+    )
+  }
 }
 
-async function setFixVersion(jiraVersion) {
-  return getJiraTicketsFromCommits()
-    .then((t) => updateJiraTickets(t, jiraVersion))
-    .catch((e) => console.error(e))
-    .then(() => console.info('Done!'))
+const token = process.env.GITHUB_TOKEN;
+if (!token) throw new Error('GITHUB_TOKEN is not set')
+const github = githubExports.getOctokit(token);
+
+async function previousTagFor(tag) {
+  let found = false;
+  for await (const page of github.paginate.iterator(
+    github.rest.repos.listTags,
+    {
+      ...githubExports.context.repo,
+      per_page: 100,
+    }
+  )) {
+    for (const candidate of page.data) {
+      if (found) return candidate.name
+      found = candidate.name === tag;
+    }
+  }
+  if (!found)
+    throw new Error(`GitHub did not return the triggering tag ${tag}.`)
+}
+
+async function getJiraTicketsFromCommits(tag) {
+  const previous = await previousTagFor(tag);
+  if (!previous) {
+    coreExports.info(
+      `No preceding tag for ${tag}. Keeping the existing Jira ticket assignments.`
+    );
+    return []
+  }
+  const ticketPattern = new RegExp(
+    `(${coreExports.getInput('project_key')}-\\d+)`,
+    'i'
+  );
+  const tickets = new Set();
+  for await (const page of github.paginate.iterator(
+    github.rest.repos.compareCommitsWithBasehead,
+    {
+      ...githubExports.context.repo,
+      basehead: `${previous}...${tag}`,
+      per_page: 100,
+    }
+  )) {
+    for (const commit of page.data.commits) {
+      const match = ticketPattern.exec(commit.commit.message);
+      if (match) tickets.add(match[1].toUpperCase());
+    }
+  }
+  return [...tickets]
+}
+
+async function findVersion(projectId, name) {
+  const versions = await jiraClient
+    .get(`rest/api/3/project/${projectId}/versions`)
+    .json();
+  return versions.find((version) => version.name === name)
+}
+
+async function releaseVersion(projectId, name, tickets) {
+  const release = {
+    released: true,
+    releaseDate: new Date().toISOString().slice(0, 10),
+  };
+  let version = await findVersion(projectId, name);
+  if (!version) {
+    try {
+      version = await jiraClient
+        .post('rest/api/3/version', {
+          json: { projectId, name, description: tickets.join(','), ...release },
+        })
+        .json();
+      coreExports.info(`Created released Jira version ${name} (${version.id}).`);
+      return version
+    } catch (error) {
+      // A concurrent run can create the same version between the lookup and POST.
+      if (![400, 409].includes(error.response?.statusCode)) throw error
+      version = await findVersion(projectId, name);
+      if (!version) throw error
+    }
+  }
+
+  if (version.released) {
+    coreExports.info(`Jira version ${name} (${version.id}) is already released.`);
+    return version
+  }
+
+  const updated = await jiraClient
+    .put(`rest/api/3/version/${version.id}`, {
+      json: release,
+    })
+    .json();
+  coreExports.info(`Released existing Jira version ${name} (${version.id}).`);
+  return updated
 }
 
 async function run() {
   try {
-    const tag_name = githubExports.context.ref.split('/').pop();
+    if (!githubExports.context.ref.startsWith('refs/tags/'))
+      throw new Error('Expected a Git tag ref.')
+    const tag = githubExports.context.ref.slice('refs/tags/'.length);
+    const name = `${githubExports.context.repo.repo}-${tag.split('/').pop().replace(/^v/, '')}`;
+    const tickets = await getJiraTicketsFromCommits(tag);
+    const version = await releaseVersion(
+      coreExports.getInput('project_id', { required: true }),
+      name,
+      tickets
+    );
 
-    let jiraVersionName = `${githubExports.context.repo.repo}-${tag_name.replace(/^v/, '')}`;
-
-    const tickets = await getJiraTicketsFromCommits();
-    console.log('tickets', tickets);
-
-    const data = await jiraClient
-      .post('rest/api/3/version', {
-        json: {
-          name: jiraVersionName,
-          projectId: coreExports.getInput('project_id'),
-          description: tickets.join(','),
-          released: true,
-          releaseDate: (new Date().toISOString()).split('T')[0],
-        },
-      })
-      .json();
-
-    coreExports.setOutput('jira_release_id', data ? data.id : '???');
-    coreExports.setOutput('jira_release_name', data ? data.name : '???');
-
-    await setFixVersion(data.name);
-  } catch (e) {
-    console.error('Error', e);
-    coreExports.setFailed(e.toString());
+    coreExports.setOutput('jira_release_id', version.id);
+    coreExports.setOutput('jira_release_name', version.name);
+    await setFixVersion(tickets, version);
+  } catch (error) {
+    coreExports.setFailed(error.message);
   }
 }
 
